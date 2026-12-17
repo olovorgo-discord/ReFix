@@ -217,6 +217,11 @@ EOS_DECLARE_FUNC(EOS_EResult) EOS_Platform_SetOverrideLocaleCode(EOS_HPlatform H
 // ---------------------------------------------------------------------------
 // Logging, ids and results
 // ---------------------------------------------------------------------------
+EOS_DECLARE_FUNC(const char*) EOS_GetVersion() {
+    static constexpr const char kEosSdkVersion[] = "1.19.0.7-52449437";
+    return kEosSdkVersion;
+}
+
 EOS_DECLARE_FUNC(EOS_EResult) EOS_Logging_SetCallback(EOS_LogMessageFunc Callback) { return ER::EOS_Success; }
 EOS_DECLARE_FUNC(EOS_EResult) EOS_Logging_SetLogLevel(EOS_ELogCategory LogCategory, EOS_ELogLevel LogLevel) { return ER::EOS_Success; }
 
@@ -518,6 +523,7 @@ void RegisterPlatformApi(Registrar& reg) {
     REFIX_BIND(reg, EOS_Platform_SetOverrideLocaleCode);
 
     REFIX_BIND(reg, EOS_Logging_SetCallback);
+    REFIX_BIND(reg, EOS_GetVersion);
     REFIX_BIND(reg, EOS_Logging_SetLogLevel);
 
     REFIX_BIND(reg, EOS_ProductUserId_IsValid);
