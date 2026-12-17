@@ -15,6 +15,7 @@
 #include "../eos_module.h"
 #include "../net/steam_backend.h"
 #include "../net/lobby_directory.h"
+#include <cstring>
 
 namespace refix {
 
@@ -297,6 +298,167 @@ EOS_DECLARE_FUNC(const char*) EOS_EResult_ToString(EOS_EResult Result) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Integrated platform options container
+//
+// EOS lets a title add integrated-platform options to a temporary container,
+// pass that container to EOS_Platform_Create, and then release it. Several
+// titles call the release path unconditionally with a null handle; that must
+// be a no-op, not an unimplemented-API diagnostic.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kIntegratedPlatformContainerMagic = 0x49504f43; // IPOC
+
+struct IntegratedPlatformOptionsContainer final {
+    struct StoredOption final {
+        StoredOption() = default;
+        StoredOption(const StoredOption&) = delete;
+        StoredOption& operator=(const StoredOption&) = delete;
+        StoredOption(StoredOption&&) noexcept = default;
+        StoredOption& operator=(StoredOption&&) noexcept = default;
+
+        EOS_IntegratedPlatform_Options Public{};
+        std::unique_ptr<EOS_IntegratedPlatform_Steam_Options> SteamOptions;
+        std::unique_ptr<char[]> OverrideLibraryPath;
+        std::unique_ptr<char[]> SteamApiInterfaceVersionsArray;
+    };
+
+    ~IntegratedPlatformOptionsContainer() = default;
+    IntegratedPlatformOptionsContainer() = default;
+    IntegratedPlatformOptionsContainer(const IntegratedPlatformOptionsContainer&) = delete;
+    IntegratedPlatformOptionsContainer& operator=(const IntegratedPlatformOptionsContainer&) = delete;
+
+    uint32_t MagicField = kIntegratedPlatformContainerMagic;
+    std::mutex Lock;
+    std::vector<StoredOption> Options;
+};
+
+IntegratedPlatformOptionsContainer* ToContainer(
+    EOS_HIntegratedPlatformOptionsContainer Handle) {
+    auto* Container = reinterpret_cast<IntegratedPlatformOptionsContainer*>(Handle);
+    if (!Container || Container->MagicField != kIntegratedPlatformContainerMagic) return nullptr;
+    return Container;
+}
+
+std::unique_ptr<char[]> CopyIntegratedPlatformString(const char* Source) {
+    if (!Source) return nullptr;
+    const size_t Length = std::strlen(Source) + 1;
+    auto Destination = std::make_unique<char[]>(Length);
+    std::memcpy(Destination.get(), Source, Length);
+    return Destination;
+}
+
+std::unique_ptr<char[]> CopyIntegratedPlatformStringArray(
+    const char* Source,
+    uint32_t ByteCount) {
+    if (!Source || ByteCount == 0) return nullptr;
+    if (ByteCount >
+        EOS_INTEGRATEDPLATFORM_STEAM_MAX_STEAMAPIINTERFACEVERSIONSARRAY_SIZE) {
+        return nullptr;
+    }
+
+    auto Destination = std::make_unique<char[]>(ByteCount + 1);
+    std::memcpy(Destination.get(), Source, ByteCount);
+    Destination[ByteCount] = '\0';
+    return Destination;
+}
+
+bool IsSteamIntegratedPlatform(const char* Type) {
+    return Type && std::strcmp(Type, EOS_IPT_Steam) == 0;
+}
+
+void CloneSteamOptions(IntegratedPlatformOptionsContainer::StoredOption& Destination,
+                      const EOS_IntegratedPlatform_Steam_Options& Source) {
+    Destination.SteamOptions =
+        std::make_unique<EOS_IntegratedPlatform_Steam_Options>(Source);
+
+    if (Destination.SteamOptions->OverrideLibraryPath) {
+        Destination.OverrideLibraryPath =
+            CopyIntegratedPlatformString(Destination.SteamOptions->OverrideLibraryPath);
+        Destination.SteamOptions->OverrideLibraryPath =
+            Destination.OverrideLibraryPath.get();
+    }
+
+    if (Destination.SteamOptions->SteamApiInterfaceVersionsArray &&
+        Destination.SteamOptions->SteamApiInterfaceVersionsArrayBytes > 0) {
+        Destination.SteamApiInterfaceVersionsArray = CopyIntegratedPlatformStringArray(
+            Destination.SteamOptions->SteamApiInterfaceVersionsArray,
+            Destination.SteamOptions->SteamApiInterfaceVersionsArrayBytes);
+
+        if (Destination.SteamApiInterfaceVersionsArray) {
+            Destination.SteamOptions->SteamApiInterfaceVersionsArray =
+                Destination.SteamApiInterfaceVersionsArray.get();
+        }
+    }
+}
+
+} // namespace
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_IntegratedPlatform_CreateIntegratedPlatformOptionsContainer(
+    const EOS_IntegratedPlatform_CreateIntegratedPlatformOptionsContainerOptions* Options,
+    EOS_HIntegratedPlatformOptionsContainer* OutIntegratedPlatformOptionsContainerHandle) {
+    if (!OutIntegratedPlatformOptionsContainerHandle) return ER::EOS_InvalidParameters;
+    if (!Options) return ER::EOS_InvalidParameters;
+
+    auto* Container = new IntegratedPlatformOptionsContainer();
+    *OutIntegratedPlatformOptionsContainerHandle =
+        reinterpret_cast<EOS_HIntegratedPlatformOptionsContainer>(Container);
+
+    RFLOG(Platform,
+          "EOS_IntegratedPlatform_CreateIntegratedPlatformOptionsContainer: created handle=%p apiVersion=%d",
+          reinterpret_cast<void*>(Container), Options->ApiVersion);
+    return ER::EOS_Success;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_IntegratedPlatformOptionsContainer_Add(
+    EOS_HIntegratedPlatformOptionsContainer Handle,
+    const EOS_IntegratedPlatformOptionsContainer_AddOptions* Options) {
+    auto* Container = ToContainer(Handle);
+    if (!Container || !Options || !Options->Options) return ER::EOS_InvalidParameters;
+
+    const EOS_IntegratedPlatform_Options& Source = *Options->Options;
+    if (!Source.Type) return ER::EOS_InvalidParameters;
+
+    IntegratedPlatformOptionsContainer::StoredOption Stored;
+    Stored.Public = Source;
+
+    if (Source.InitOptions && IsSteamIntegratedPlatform(Source.Type)) {
+        CloneSteamOptions(
+            Stored,
+            *reinterpret_cast<const EOS_IntegratedPlatform_Steam_Options*>(Source.InitOptions));
+    }
+
+    std::lock_guard<std::mutex> Lock(Container->Lock);
+    if (Container->Options.size() >= 32) return ER::EOS_LimitExceeded;
+    Container->Options.push_back(std::move(Stored));
+
+    RFLOG(Platform,
+          "EOS_IntegratedPlatformOptionsContainer_Add: handle=%p type='%s' flags=0x%x count=%d",
+          reinterpret_cast<void*>(Container),
+          Source.Type,
+          static_cast<unsigned int>(Source.Flags),
+          static_cast<int>(Container->Options.size()));
+    return ER::EOS_Success;
+}
+
+EOS_DECLARE_FUNC(void) EOS_IntegratedPlatformOptionsContainer_Release(
+    EOS_HIntegratedPlatformOptionsContainer IntegratedPlatformOptionsContainerHandle) {
+    auto* Container = ToContainer(IntegratedPlatformOptionsContainerHandle);
+    if (!Container) {
+        RFLOG(Platform,
+              "EOS_IntegratedPlatformOptionsContainer_Release: ignored handle=%p",
+              reinterpret_cast<void*>(IntegratedPlatformOptionsContainerHandle));
+        return;
+    }
+
+    RFLOG(Platform,
+          "EOS_IntegratedPlatformOptionsContainer_Release: released handle=%p optionCount=%d",
+          reinterpret_cast<void*>(Container),
+          static_cast<int>(Container->Options.size()));
+    delete Container;
+}
 namespace refix {
 
 void RegisterPlatformApi(Registrar& reg) {
@@ -336,6 +498,11 @@ void RegisterPlatformApi(Registrar& reg) {
     REFIX_BIND(reg, EOS_Platform_GetModsInterface);
     REFIX_BIND(reg, EOS_Platform_GetProgressionSnapshotInterface);
     REFIX_BIND(reg, EOS_Platform_GetIntegratedPlatformInterface);
+
+    // Unreal 5.7 exercises these even when no integrated platform is enabled.
+    REFIX_BIND(reg, EOS_IntegratedPlatform_CreateIntegratedPlatformOptionsContainer);
+    REFIX_BIND(reg, EOS_IntegratedPlatformOptionsContainer_Add);
+    REFIX_BIND(reg, EOS_IntegratedPlatformOptionsContainer_Release);
     REFIX_BIND(reg, EOS_RTC_GetAudioInterface);
 
     REFIX_BIND(reg, EOS_Platform_GetApplicationStatus);
