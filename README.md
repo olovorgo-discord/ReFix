@@ -151,6 +151,11 @@ IsolateSaves = true        ; each profile keeps its own saves
 RealAppId =                ; the game's real AppID
 OnlineServices = auto      ; Mixed: auto | on | off (the overlay's Steam button wins)
 
+[EOS]
+Mode = passthrough         ; use the genuine local EOSSDK when available
+DeviceIdAuth = true        ; synthesize device-ID login for Steam compatibility
+PreserveNativeIdentity = false ; preserve Xbox XSTS credentials, ID tokens, and account records
+
 [Network]
 DiscoveryPort = 47584      ; LAN discovery
 CustomBroadcasts =         ; extra broadcast IPs for VPNs, comma-separated

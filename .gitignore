@@ -94,3 +94,6 @@ client_secret_*.json
 # Local AI-agent files and audit reports
 .agents/
 anti-slop/
+
+# Runtime-generated root deployment file; the tracked distribution copy lives in bin\lan.
+/bin/steam_appid.txt

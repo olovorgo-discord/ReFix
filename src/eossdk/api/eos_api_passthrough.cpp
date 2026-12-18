@@ -53,6 +53,38 @@ static EOS_ProductUserId g_localProductUserId = nullptr;
 static std::mutex g_puidMutex;
 static std::map<EOS_ProductUserId, std::string> g_puidToSteamId;
 
+// Titles such as GOW E-Day authenticate through an Xbox XSTS credential. The
+// Steam compatibility hooks below intentionally mutate the EOS ID token and
+// external-account records. PreserveNativeIdentity disables those mutations.
+bool PreserveNativeIdentity() {
+    static const bool preserve = Config::Get().GetBool("EOS", "PreserveNativeIdentity", false);
+    return preserve;
+}
+
+struct NativeLoginContext {
+    void* OriginalClientData = nullptr;
+    EOS_Connect_OnLoginCallback OriginalCompletionDelegate = nullptr;
+};
+
+static void EOS_CALL OnNativeLoginCallback(const EOS_Connect_LoginCallbackInfo* Data) {
+    if (!Data || !Data->ClientData) return;
+    auto* ctx = static_cast<NativeLoginContext*>(Data->ClientData);
+    if (Data->ResultCode == EOS_EResult::EOS_Success && Data->LocalUserId) {
+        g_localProductUserId = Data->LocalUserId;
+        RFLOG(Auth, "[Passthrough] Native credential login succeeded; real PUID=%p", Data->LocalUserId);
+    } else {
+        RFLOG(Auth, "[Passthrough] Native credential login returned result=%d", (int)Data->ResultCode);
+    }
+    if (!ctx->OriginalCompletionDelegate) {
+        delete ctx;
+        return;
+    }
+    EOS_Connect_LoginCallbackInfo info = *Data;
+    info.ClientData = ctx->OriginalClientData;
+    ctx->OriginalCompletionDelegate(&info);
+    delete ctx;
+}
+
 struct ExtendedTokenWrapper {
     EOS_Connect_IdToken publicToken{};
     std::string extendedJwt;
@@ -208,8 +240,16 @@ EOS_DECLARE_FUNC(void) Passthrough_EOS_Connect_Login(
     }
 
     int credType = (int)Options->Credentials->Type;
-    // 1 = STEAM_APP_TICKET, 18 = STEAM_SESSION_TICKET
+    // 1 = STEAM_APP_TICKET, 18 = STEAM_SESSION_TICKET, 3 = XBOX_XSTS_TOKEN
     if (credType != 1 && credType != 18) {
+        if (PreserveNativeIdentity()) {
+            auto* ctx = new NativeLoginContext();
+            ctx->OriginalClientData = ClientData;
+            ctx->OriginalCompletionDelegate = CompletionDelegate;
+            RFLOG(Auth, "[Passthrough] Preserving native credentialType=%d; forwarding login, ID token, and account records", credType);
+            g_orig_EOS_Connect_Login(Handle, Options, ctx, OnNativeLoginCallback);
+            return;
+        }
         RFLOG(Auth, "[Passthrough] EOS_Connect_Login with credType=%d; forwarding directly to genuine SDK", credType);
         g_orig_EOS_Connect_Login(Handle, Options, ClientData, CompletionDelegate);
         return;
@@ -414,6 +454,7 @@ EOS_DECLARE_FUNC(uint32_t) Passthrough_EOS_Connect_GetProductUserExternalAccount
     if (g_orig_EOS_Connect_GetProductUserExternalAccountCount) {
         realCount = g_orig_EOS_Connect_GetProductUserExternalAccountCount(Handle, Options);
     }
+    if (PreserveNativeIdentity()) return realCount;
     if (realCount == 0 && Options && Options->TargetUserId) {
         if (g_localProductUserId && Options->TargetUserId != g_localProductUserId) {
             return 0u;
@@ -433,6 +474,7 @@ EOS_DECLARE_FUNC(EOS_EResult) Passthrough_EOS_Connect_CopyProductUserExternalAcc
 
     if (g_orig_EOS_Connect_CopyProductUserExternalAccountByAccountType) {
         EOS_EResult res = g_orig_EOS_Connect_CopyProductUserExternalAccountByAccountType(Handle, Options, OutExternalAccountInfo);
+        if (PreserveNativeIdentity()) return res;
         if (res == EOS_EResult::EOS_Success && *OutExternalAccountInfo != nullptr) {
             return EOS_EResult::EOS_Success;
         }
@@ -478,6 +520,7 @@ EOS_DECLARE_FUNC(EOS_EResult) Passthrough_EOS_Connect_CopyProductUserExternalAcc
 
     if (g_orig_EOS_Connect_CopyProductUserExternalAccountByIndex) {
         EOS_EResult res = g_orig_EOS_Connect_CopyProductUserExternalAccountByIndex(Handle, Options, OutExternalAccountInfo);
+        if (PreserveNativeIdentity()) return res;
         if (res == EOS_EResult::EOS_Success && *OutExternalAccountInfo != nullptr) {
             return EOS_EResult::EOS_Success;
         }
@@ -503,6 +546,7 @@ EOS_DECLARE_FUNC(EOS_EResult) Passthrough_EOS_Connect_CopyProductUserExternalAcc
 
     if (g_orig_EOS_Connect_CopyProductUserExternalAccountByAccountId) {
         EOS_EResult res = g_orig_EOS_Connect_CopyProductUserExternalAccountByAccountId(Handle, Options, OutExternalAccountInfo);
+        if (PreserveNativeIdentity()) return res;
         if (res == EOS_EResult::EOS_Success && *OutExternalAccountInfo != nullptr) {
             return EOS_EResult::EOS_Success;
         }
@@ -528,6 +572,7 @@ EOS_DECLARE_FUNC(EOS_EResult) Passthrough_EOS_Connect_CopyProductUserInfo(
 
     if (g_orig_EOS_Connect_CopyProductUserInfo) {
         EOS_EResult res = g_orig_EOS_Connect_CopyProductUserInfo(Handle, Options, OutExternalAccountInfo);
+        if (PreserveNativeIdentity()) return res;
         if (res == EOS_EResult::EOS_Success && *OutExternalAccountInfo != nullptr) {
             return EOS_EResult::EOS_Success;
         }
@@ -571,6 +616,14 @@ EOS_DECLARE_FUNC(EOS_EResult) Passthrough_EOS_Connect_CopyIdToken(
 
     EOS_Connect_IdToken* realToken = nullptr;
     EOS_EResult res = g_orig_EOS_Connect_CopyIdToken(Handle, Options, &realToken);
+    if (PreserveNativeIdentity()) {
+        if (res == EOS_EResult::EOS_Success && realToken) {
+            RFLOG(Auth, "[Passthrough] Preserving native EOS_Connect_IdToken byte-for-byte (JWT length=%zu)",
+                  realToken->JsonWebToken ? std::strlen(realToken->JsonWebToken) : 0u);
+        }
+        *OutIdToken = realToken;
+        return res;
+    }
     if (res != EOS_EResult::EOS_Success || !realToken) {
         return res;
     }
@@ -674,6 +727,12 @@ EOS_DECLARE_FUNC(void) Passthrough_EOS_Connect_VerifyIdToken(
     const EOS_Connect_OnVerifyIdTokenCallback CompletionDelegate
 ) {
     if (!CompletionDelegate) return;
+
+    if (PreserveNativeIdentity() && g_orig_EOS_Connect_VerifyIdToken) {
+        RFLOG(Auth, "[Passthrough] Preserving native EOS_Connect_VerifyIdToken callback");
+        g_orig_EOS_Connect_VerifyIdToken(Handle, Options, ClientData, CompletionDelegate);
+        return;
+    }
 
     auto* ctx = new VerifyIdTokenContext();
     ctx->OriginalClientData = ClientData;
