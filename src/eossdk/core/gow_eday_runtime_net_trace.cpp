@@ -18,16 +18,48 @@
 
 namespace refix {
 namespace {
-// ApplicationActivationManager can drop arbitrary caller environment
-// variables across MSIX activation. A ProgramData marker survives that
-// boundary and is accepted in addition to REFIX_GOW_DAY_NET_TRACE=1.
-constexpr char kTraceMarkerPath[] = "C:\\ProgramData\\EasyAntiCheat_EOS\\traces\\gow-day-net-trace.enabled";
-constexpr char kTraceLogPath[] = "C:\\ProgramData\\EasyAntiCheat_EOS\\traces\\gow-day-net-trace.log";
+// Diagnostics live in user-owned storage because ProgramData permissions can
+// differ across MSIX activations. The heartbeat is unconditional; the detailed
+// trace still obeys either REFIX_GOW_DAY_NET_TRACE=1 or either marker file.
+constexpr char kTraceMarkerPathProgramData[] = "C:\\ProgramData\\EasyAntiCheat_EOS\\traces\\gow-day-net-trace.enabled";
 
-void TraceLog(const char* format, ...) {
-    static std::mutex traceMutex;
-    char message[4096]{};
+char g_traceDirectory[MAX_PATH] = {};
+char g_traceMarkerPathLocal[MAX_PATH] = {};
+char g_traceLogPath[MAX_PATH] = {};
+char g_heartbeatLogPath[MAX_PATH] = {};
+bool g_tracePathsResolved = false;
 
+bool ResolveTracePaths() {
+    if (g_tracePathsResolved) return true;
+
+    char localAppData[MAX_PATH] = {};
+    const DWORD localAppDataLength =
+        GetEnvironmentVariableA("LOCALAPPDATA", localAppData, sizeof(localAppData));
+    if (localAppDataLength == 0 || localAppDataLength >= sizeof(localAppData)) {
+        std::snprintf(localAppData, sizeof(localAppData), "C:\\Users\\unrea\\AppData\\Local");
+    }
+
+    CreateDirectoryA(localAppData, nullptr);
+    std::snprintf(g_traceDirectory, sizeof(g_traceDirectory), "%s\\GearsEACEmulator", localAppData);
+    CreateDirectoryA(g_traceDirectory, nullptr);
+
+    std::snprintf(g_traceMarkerPathLocal, sizeof(g_traceMarkerPathLocal),
+                  "%s\\gow-day-net-trace.enabled", g_traceDirectory);
+    std::snprintf(g_traceLogPath, sizeof(g_traceLogPath),
+                  "%s\\GoWDayRuntimeNetTrace.log", g_traceDirectory);
+    std::snprintf(g_heartbeatLogPath, sizeof(g_heartbeatLogPath),
+                  "%s\\GoWDayRuntimeNetTrace.load.log", g_traceDirectory);
+
+    CreateDirectoryA("C:\\ProgramData\\EasyAntiCheat_EOS", nullptr);
+    CreateDirectoryA("C:\\ProgramData\\EasyAntiCheat_EOS\\traces", nullptr);
+    g_tracePathsResolved = true;
+    return true;
+}
+
+void AppendLog(const char* path, const char* format, ...) {
+    if (!path || !path[0]) return;
+
+    char message[4096] = {};
     va_list arguments;
     va_start(arguments, format);
     std::vsnprintf(message, sizeof(message), format, arguments);
@@ -36,18 +68,43 @@ void TraceLog(const char* format, ...) {
     SYSTEMTIME time{};
     GetLocalTime(&time);
 
-    std::lock_guard<std::mutex> lock(traceMutex);
-    FILE* file = std::fopen(kTraceLogPath, "a");
-    if (!file) {
-        return;
-    }
+    FILE* file = std::fopen(path, "a");
+    if (!file) return;
 
     std::fprintf(file,
-                  "[%04u-%02u-%02u %02u:%02u:%02u.%03u] [T%04lu] %s\\n",
-                  (unsigned)time.wYear, (unsigned)time.wMonth, (unsigned)time.wDay, (unsigned)time.wHour,
-                  (unsigned)time.wMinute, (unsigned)time.wSecond, (unsigned)time.wMilliseconds,
-                  (unsigned long)GetCurrentThreadId(), message);
+                  "[%04u-%02u-%02u %02u:%02u:%02u.%03u] [T%04lu] %s\n",
+                  (unsigned)time.wYear,
+                  (unsigned)time.wMonth,
+                  (unsigned)time.wDay,
+                  (unsigned)time.wHour,
+                  (unsigned)time.wMinute,
+                  (unsigned)time.wSecond,
+                  (unsigned)time.wMilliseconds,
+                  (unsigned long)GetCurrentThreadId(),
+                  message);
     std::fclose(file);
+}
+
+void HeartbeatLog(const char* format, ...) {
+    if (!g_tracePathsResolved) return;
+
+    char message[4096] = {};
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(message, sizeof(message), format, arguments);
+    va_end(arguments);
+    AppendLog(g_heartbeatLogPath, "%s", message);
+}
+
+void TraceLog(const char* format, ...) {
+    if (!g_tracePathsResolved) return;
+
+    char message[4096] = {};
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(message, sizeof(message), format, arguments);
+    va_end(arguments);
+    AppendLog(g_traceLogPath, "%s", message);
 }
 
 constexpr std::uintptr_t kRvaResultAggregator = 0x92a21f4;
@@ -246,8 +303,19 @@ void InstallGoWDayRuntimeNetTrace() {
     if (triedInstall) return;
     triedInstall = true;
 
-    CreateDirectoryA("C:\\ProgramData\\EasyAntiCheat_EOS", nullptr);
-    CreateDirectoryA("C:\\ProgramData\\EasyAntiCheat_EOS\\traces", nullptr);
+    ResolveTracePaths();
+
+    HMODULE dllModule = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCSTR>(&ResolveTracePaths),
+                       &dllModule);
+    char dllPath[MAX_PATH] = {};
+    if (dllModule) GetModuleFileNameA(dllModule, dllPath, sizeof(dllPath));
+
+    HeartbeatLog("[GoWNetTrace] proxy module loaded dll='%s' pid=%lu",
+                 dllPath,
+                 (unsigned long)GetCurrentProcessId());
 
     char enabled[8] = {};
     const DWORD environmentLength =
@@ -255,18 +323,29 @@ void InstallGoWDayRuntimeNetTrace() {
     const bool environmentEnabled =
         environmentLength > 0 && environmentLength < sizeof(enabled) &&
         strcmp(enabled, "1") == 0;
-    const bool markerEnabled =
-        GetFileAttributesA(kTraceMarkerPath) != INVALID_FILE_ATTRIBUTES;
+    const bool localMarkerEnabled =
+        GetFileAttributesA(g_traceMarkerPathLocal) != INVALID_FILE_ATTRIBUTES;
+    const bool programDataMarkerEnabled =
+        GetFileAttributesA(kTraceMarkerPathProgramData) != INVALID_FILE_ATTRIBUTES;
 
-    if (!environmentEnabled && !markerEnabled) {
+    if (!environmentEnabled && !localMarkerEnabled && !programDataMarkerEnabled) {
         TraceLog("[GoWNetTrace] not enabled (set REFIX_GOW_DAY_NET_TRACE=1 or create %s)",
-                 kTraceMarkerPath);
+                 g_traceMarkerPathLocal);
+        HeartbeatLog("[GoWNetTrace] detailed trace disabled; localMarker=%d programDataMarker=%d",
+                     localMarkerEnabled ? 1 : 0,
+                     programDataMarkerEnabled ? 1 : 0);
         return;
     }
 
-    TraceLog("[GoWNetTrace] enable check environment=%d marker=%d marker_path=%s log_path=%s",
-             environmentEnabled ? 1 : 0, markerEnabled ? 1 : 0,
-             kTraceMarkerPath, kTraceLogPath);
+    TraceLog("[GoWNetTrace] enable check environment=%d localMarker=%d programDataMarker=%d marker_path=%s log_path=%s",
+             environmentEnabled ? 1 : 0,
+             localMarkerEnabled ? 1 : 0,
+             programDataMarkerEnabled ? 1 : 0,
+             g_traceMarkerPathLocal,
+             g_traceLogPath);
+    HeartbeatLog("[GoWNetTrace] detailed trace enabled; localMarker=%d programDataMarker=%d",
+                 localMarkerEnabled ? 1 : 0,
+                 programDataMarkerEnabled ? 1 : 0);
 
     HMODULE gameModule = GetModuleHandleW(nullptr);
     if (!gameModule) {
