@@ -19,6 +19,7 @@
 #include "eos_module.h"
 #include "api/eos_api_passthrough.h"
 #include "core/eos_registry_redirect.h"
+#include "core/gow_eday_runtime_net_trace.h"
 
 HMODULE g_hDllModule = nullptr;
 
@@ -203,6 +204,7 @@ void InitialiseModule() {
     g_initialised = true;
 
     InstallRegistryRedirectHooks();
+    InstallGoWDayRuntimeNetTrace();
 
     BuildStubs();
     for (int i = 0; i < kExportCount; i++)
