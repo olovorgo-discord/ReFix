@@ -109,6 +109,7 @@ void TraceLog(const char* format, ...) {
 
 constexpr std::uintptr_t kRvaResultAggregator = 0x92a21f4;
 constexpr std::uintptr_t kRvaSessionResultPublisher = 0x92c9b98;
+constexpr std::uintptr_t kRvaLoginResultHandlerA = 0x9393468;
 constexpr std::uintptr_t kRvaAggregatorReturnAfterConnectionPublish = 0x92cf1b5;
 constexpr std::uintptr_t kRvaSessionPublisherReturnAfterServerReady = 0x1254bce;
 
@@ -119,15 +120,26 @@ constexpr std::array<std::uint8_t, 12> kSessionPublisherSignature = {
     0x48, 0x3b, 0xd1, 0x0f, 0x84, 0x8b, 0x00, 0x00, 0x00, 0xc5, 0xfc, 0x10
 };
 
-constexpr std::array<std::uint32_t, 4> kWantedResultCodes = {
-    0x5637ed35, 0x20bbe5c0, 0xccfc0c5b, 0xdcb4cf30
+// Login_ResultHandler_A compares the qword at result+0x18 with this token.
+constexpr std::array<std::uint8_t, 12> kLoginResultHandlerSignature = {
+    0x48, 0x89, 0x5c, 0x24, 0x18,
+    0x48, 0x89, 0x74, 0x24, 0x20,
+    0x55, 0x57
+};
+constexpr std::uint64_t kLoginSuccessToken = 0xdf9633a4ULL;
+
+constexpr std::array<std::uint32_t, 5> kWantedResultCodes = {
+    0x5637ed35, 0x20bbe5c0, 0xccfc0c5b, 0xdcb4cf30,
+    static_cast<std::uint32_t>(kLoginSuccessToken)
 };
 
 using ResultAggregator = void(*)(void*, void*, std::uintptr_t, std::uintptr_t);
 using SessionResultPublisher = void*(*)(void*, void*);
+using LoginResultHandlerA = void(*)(void*, void*, void*);
 
 ResultAggregator g_originalResultAggregator = nullptr;
 SessionResultPublisher g_originalSessionResultPublisher = nullptr;
+LoginResultHandlerA g_originalLoginResultHandlerA = nullptr;
 std::uintptr_t g_base = 0;
 std::uintptr_t g_expectedAggregatorReturn = 0;
 std::uintptr_t g_expectedSessionPublisherReturn = 0;
@@ -270,6 +282,52 @@ void HookResultAggregator(void* a1, void* a2, std::uintptr_t a3, std::uintptr_t 
     DumpIndirect("A3", &a3, seq);
 }
 
+void HookLoginResultHandlerA(void* context, void* payload, void* result) {
+    static std::uint32_t sequence = 0;
+    if (!g_originalLoginResultHandlerA) return;
+
+    const std::uint32_t seq = ++sequence;
+    std::uint64_t resultToken = 0;
+    const bool resultTokenRead =
+        ReadAddressRange(reinterpret_cast<const std::uint8_t*>(result) + 0x18,
+                         sizeof(resultToken), &resultToken);
+
+    TraceLog("[GoWNetTrace] seq=%03u LOGIN_RESULT_BEGIN context=%016llx "
+          "payload=%016llx result=%016llx tokenRead=%d token=%016llx success=%d",
+          seq,
+          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(context)),
+          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(payload)),
+          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(result)),
+          resultTokenRead ? 1 : 0,
+          static_cast<unsigned long long>(resultToken),
+          (resultTokenRead && resultToken == kLoginSuccessToken) ? 1 : 0);
+
+    DumpWords("LOGIN_CONTEXT", reinterpret_cast<std::uintptr_t>(context), seq);
+    DumpWords("LOGIN_PAYLOAD", reinterpret_cast<std::uintptr_t>(payload), seq);
+    DumpWords("LOGIN_RESULT", reinterpret_cast<std::uintptr_t>(result), seq);
+    DumpIndirect("LOGIN_CONTEXT", context, seq);
+
+    g_originalLoginResultHandlerA(context, payload, result);
+
+    std::uint64_t resultTokenAfter = 0;
+    const bool resultTokenAfterRead =
+        ReadAddressRange(reinterpret_cast<const std::uint8_t*>(result) + 0x18,
+                         sizeof(resultTokenAfter), &resultTokenAfter);
+
+    TraceLog("[GoWNetTrace] seq=%03u LOGIN_RESULT_END context=%016llx "
+          "payload=%016llx result=%016llx tokenRead=%d token=%016llx success=%d",
+          seq,
+          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(context)),
+          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(payload)),
+          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(result)),
+          resultTokenAfterRead ? 1 : 0,
+          static_cast<unsigned long long>(resultTokenAfter),
+          (resultTokenAfterRead && resultTokenAfter == kLoginSuccessToken) ? 1 : 0);
+
+    DumpWords("LOGIN_CONTEXT_AFTER", reinterpret_cast<std::uintptr_t>(context), seq);
+    DumpIndirect("LOGIN_CONTEXT_AFTER", context, seq);
+}
+
 void* HookSessionResultPublisher(void* a1, void* a2) {
     static std::uint32_t sequence = 0;
     const std::uintptr_t returnAddress = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
@@ -360,6 +418,7 @@ void InstallGoWDayRuntimeNetTrace() {
 
     const std::uintptr_t aggregator = g_base + kRvaResultAggregator;
     const std::uintptr_t publisher = g_base + kRvaSessionResultPublisher;
+    const std::uintptr_t loginResultHandler = g_base + kRvaLoginResultHandlerA;
     if (!SignatureMatches(aggregator, kAggregatorSignature)) {
         TraceLog("[GoWNetTrace] aggregator signature mismatch base=%016llx target=%016llx",
               static_cast<unsigned long long>(g_base),
@@ -370,6 +429,13 @@ void InstallGoWDayRuntimeNetTrace() {
         TraceLog("[GoWNetTrace] session publisher signature mismatch base=%016llx target=%016llx",
               static_cast<unsigned long long>(g_base),
               static_cast<unsigned long long>(publisher));
+        return;
+    }
+
+    if (!SignatureMatches(loginResultHandler, kLoginResultHandlerSignature)) {
+        TraceLog("[GoWNetTrace] login result handler signature mismatch base=%016llx target=%016llx",
+              static_cast<unsigned long long>(g_base),
+              static_cast<unsigned long long>(loginResultHandler));
         return;
     }
 
@@ -388,37 +454,49 @@ void InstallGoWDayRuntimeNetTrace() {
     const MH_STATUS pubCreate = MH_CreateHook(reinterpret_cast<void*>(publisher),
                                                reinterpret_cast<void*>(&HookSessionResultPublisher),
                                                reinterpret_cast<void**>(&g_originalSessionResultPublisher));
+    const MH_STATUS loginCreate = MH_CreateHook(reinterpret_cast<void*>(loginResultHandler),
+                                                  reinterpret_cast<void*>(&HookLoginResultHandlerA),
+                                                  reinterpret_cast<void**>(&g_originalLoginResultHandlerA));
 
-    if (aggCreate != MH_OK || pubCreate != MH_OK) {
-        TraceLog("[GoWNetTrace] hook creation failed agg=%d pub=%d",
-              static_cast<int>(aggCreate), static_cast<int>(pubCreate));
+    if (aggCreate != MH_OK || pubCreate != MH_OK || loginCreate != MH_OK) {
+        TraceLog("[GoWNetTrace] hook creation failed agg=%d pub=%d login=%d",
+              static_cast<int>(aggCreate), static_cast<int>(pubCreate),
+              static_cast<int>(loginCreate));
         if (aggCreate == MH_OK) MH_RemoveHook(reinterpret_cast<void*>(aggregator));
         if (pubCreate == MH_OK) MH_RemoveHook(reinterpret_cast<void*>(publisher));
+        if (loginCreate == MH_OK) MH_RemoveHook(reinterpret_cast<void*>(loginResultHandler));
         g_originalResultAggregator = nullptr;
         g_originalSessionResultPublisher = nullptr;
+        g_originalLoginResultHandlerA = nullptr;
         return;
     }
 
     const MH_STATUS aggEnable = MH_EnableHook(reinterpret_cast<void*>(aggregator));
     const MH_STATUS pubEnable = MH_EnableHook(reinterpret_cast<void*>(publisher));
-    if (aggEnable != MH_OK || pubEnable != MH_OK) {
-        TraceLog("[GoWNetTrace] hook enable failed agg=%d pub=%d",
-              static_cast<int>(aggEnable), static_cast<int>(pubEnable));
+    const MH_STATUS loginEnable = MH_EnableHook(reinterpret_cast<void*>(loginResultHandler));
+    if (aggEnable != MH_OK || pubEnable != MH_OK || loginEnable != MH_OK) {
+        TraceLog("[GoWNetTrace] hook enable failed agg=%d pub=%d login=%d",
+              static_cast<int>(aggEnable), static_cast<int>(pubEnable),
+              static_cast<int>(loginEnable));
         MH_DisableHook(reinterpret_cast<void*>(aggregator));
         MH_DisableHook(reinterpret_cast<void*>(publisher));
+        MH_DisableHook(reinterpret_cast<void*>(loginResultHandler));
         MH_RemoveHook(reinterpret_cast<void*>(aggregator));
         MH_RemoveHook(reinterpret_cast<void*>(publisher));
+        MH_RemoveHook(reinterpret_cast<void*>(loginResultHandler));
         g_originalResultAggregator = nullptr;
         g_originalSessionResultPublisher = nullptr;
+        g_originalLoginResultHandlerA = nullptr;
         return;
     }
 
     g_installed = true;
     TraceLog("[GoWNetTrace] installed base=%016llx aggregator=%016llx publisher=%016llx "
-          "wantedTokens=5637ed35,20bbe5c0,ccfc0c5b,dcb4cf30",
+          "loginResult=%016llx wantedTokens=5637ed35,20bbe5c0,ccfc0c5b,dcb4cf30,df9633a4",
           static_cast<unsigned long long>(g_base),
           static_cast<unsigned long long>(aggregator),
-          static_cast<unsigned long long>(publisher));
+          static_cast<unsigned long long>(publisher),
+          static_cast<unsigned long long>(loginResultHandler));
 }
 
 } // namespace refix
